@@ -1,0 +1,18 @@
+dataflow DataLake {
+
+  producer ClickStream DATA frequency: high {
+      user_id    : STRING_TYPE,
+      event_time : TIMESTAMP
+  }
+
+  producer ViewStream DATA frequency: medium {
+      device_id  : STRING_TYPE,
+      event_time : TIMESTAMP
+  }
+
+  consumer ClickStorage  DATA frequency: low delivery: at_least_once
+  consumer ViewStorage DATA frequency: low delivery: at_least_once
+
+  edge ClickStream  -> ClickStorage
+  edge ViewStream -> ViewStorage
+}

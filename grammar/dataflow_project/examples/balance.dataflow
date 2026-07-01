@@ -1,0 +1,44 @@
+dataflow AccountBalance {
+
+  producer Transactions DATA frequency: high {
+      account_id : STRING_TYPE,
+      amount     : DOUBLE,
+      type       : STRING_TYPE,
+      event_time : TIMESTAMP
+  }
+
+  filter ValidTransactions {
+      amount > 0.0 AND account_id IS NOT NULL AND type IS NOT NULL
+  }
+
+  derive SignedAmount {
+      CASE type
+          WHEN 'deposit'    THEN amount
+          WHEN 'withdrawal' THEN amount * -1.0
+          ELSE 0.0
+      END AS signed_amount
+  }
+
+  select ForAggregation {
+      account_id,
+      signed_amount
+  }
+
+  aggregate Balance {
+      GROUP BY account_id
+      SUM(signed_amount) AS balance
+  }
+
+  map_to_state CurrentBalance {
+      KEY account_id VALUE balance USING REPLACE
+  }
+
+  consumer BalanceService STATE frequency: high delivery: at_least_once
+
+  edge Transactions      -> ValidTransactions
+  edge ValidTransactions -> SignedAmount
+  edge SignedAmount       -> ForAggregation
+  edge ForAggregation    -> Balance
+  edge Balance           -> CurrentBalance
+  edge CurrentBalance    -> BalanceService
+}

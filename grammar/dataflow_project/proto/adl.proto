@@ -1,0 +1,316 @@
+syntax = "proto3";
+
+package dataflow.adl.v1;
+
+
+
+
+message Dataflow {
+  string          name  = 1;
+  repeated Node   nodes = 2;  
+  repeated Edge   edges = 3;
+}
+
+
+
+// Every declared element is a node: producers, consumers, action components.
+// The id is the name the user declared (e.g. "SensorStream", "ValidReadings").
+
+message Node {
+  string id = 1;
+  oneof kind {
+    Producer  producer  = 2;
+    Consumer  consumer  = 3;
+    Step      step      = 4;
+  }
+}
+
+
+
+// Direct translation of: edge Name -> Name [SCHEDULE: "..."]
+
+message Edge {
+  string from_node = 1;
+  string to_node   = 2;
+  string schedule  = 3;  // raw string as declared, e.g. "0 6 * * *" or "every 1 hour"
+                          // empty = continuous (no schedule declared)
+}
+
+
+// Direct translation of: producer Name type frequency { fieldDef* }
+message Producer {
+  string           name      = 1;
+  PipelineMode     mode      = 2;
+  FrequencyVal     frequency = 3;
+  repeated FieldDef schema   = 4;  // required — grammar enforces this
+}
+
+
+// Direct translation of: consumer Name type frequency delivery [schema?]
+message Consumer {
+  string            name     = 1;
+  PipelineMode      mode     = 2;
+  FrequencyVal      frequency = 3;
+  DeliveryVal       delivery  = 4;
+  repeated FieldDef schema    = 5;  // optional — declared expected schema
+                                    // empty = no schema contract declared
+}
+
+
+// Direct translation of: name : typeName
+
+message FieldDef {
+  string    name = 1;
+  FieldType type = 2;
+}
+
+enum FieldType {
+  FIELD_TYPE_UNSPECIFIED = 0;
+  DOUBLE                 = 1;
+  LONG                   = 2;
+  STRING                 = 3;
+  BOOLEAN                = 4;
+  TIMESTAMP              = 5;
+}
+
+
+
+message Step {
+  string id = 1;
+  oneof operation {
+    Filter     filter       = 2;
+    Derive     derive       = 3;
+    Select     select       = 4;
+    Window     window       = 5;
+    Aggregate  aggregate    = 6;
+    Join       join         = 7;
+    MapToState map_to_state = 8;
+    MapToData  map_to_data  = 9;
+  }
+}
+
+
+
+message Filter {
+  Expression predicate = 1;
+}
+
+
+message Derive {
+  repeated DeriveExpr expressions = 1;
+}
+
+message DeriveExpr {
+  Expression transform     = 1;
+  string     output_column = 2;
+}
+
+
+
+message Select {
+  repeated string columns = 1;  // empty = SELECT * (keep all)
+}
+
+
+message Window {
+  string duration    = 1;  // e.g. "10 minutes"
+  string slide       = 2;  // empty = tumbling; set = sliding
+  string time_column = 3;
+}
+
+
+message Aggregate {
+  repeated string  group_by = 1;
+  repeated AggExpr aggs     = 2;
+}
+
+message AggExpr {
+  string     output_name = 1;
+  AggFunc    function    = 2;
+  Expression input       = 3;  
+}
+
+enum AggFunc {
+  AGG_FUNC_UNSPECIFIED = 0;
+  SUM                  = 1;
+  COUNT                = 2;
+  AVG                  = 3;
+  MAX                  = 4;
+  MIN                  = 5;
+  LAST                 = 6;
+  FIRST                = 7;
+  STDDEV               = 8;
+  VARIANCE             = 9;
+  COLLECT_LIST         = 10;
+}
+
+// join Name { left + right ON lkey = rkey TYPE type }
+
+message Join {
+  string       left_key          = 1;
+  string       right_key         = 2;
+  JoinType     join_type         = 3;
+  PipelineMode right_source_mode = 4;  // inferred by router from right input's mode
+}
+
+enum JoinType {
+  JOIN_TYPE_UNSPECIFIED = 0;
+  INNER                 = 1;
+  LEFT                  = 2;
+  LEFT_SEMI             = 3;
+  FULL                  = 4;
+  FULL_OUTER            = 5;
+}
+
+
+
+
+message MapToState {
+  string         key_column   = 1;
+  string         value_column = 2;
+  StateOperation operation    = 3;
+}
+
+enum StateOperation {
+  STATE_OPERATION_UNSPECIFIED = 0;
+  REPLACE                     = 1;
+  INCREMENT                   = 2;
+  DECREMENT                   = 3;
+  MAXIMUM                     = 4;
+  MINIMUM                     = 5;
+  COLLECT                     = 6;
+}
+
+
+
+message MapToData {
+  StreamOperator operator = 1;
+}
+
+enum StreamOperator {
+  STREAM_OPERATOR_UNSPECIFIED = 0;
+  ISTREAM                     = 1;
+  DSTREAM                     = 2;
+  RSTREAM                     = 3;
+}
+
+
+
+message Expression {
+  oneof expr {
+    ComparisonExpr   comparison = 1;
+    LogicalExpr      logical    = 2;
+    FunctionCallExpr function   = 3;
+    ColumnRef        column_ref = 4;
+    Literal          literal    = 5;
+    ArithmeticExpr   arithmetic = 6;
+    BetweenExpr      between    = 7;
+    IsNullExpr       is_null    = 8;
+    CaseExpr         case_expr  = 9;
+  }
+}
+
+message ComparisonExpr {
+  Expression left     = 1;
+  CompareOp  operator = 2;
+  Expression right    = 3;
+}
+
+enum CompareOp {
+  COMPARE_OP_UNSPECIFIED = 0;
+  EQ  = 1;
+  NEQ = 2;
+  GT  = 3;
+  LT  = 4;
+  GTE = 5;
+  LTE = 6;
+}
+
+message LogicalExpr {
+  LogicalOperator     operator = 1;
+  repeated Expression operands = 2;
+}
+
+enum LogicalOperator {
+  LOGICAL_OPERATOR_UNSPECIFIED = 0;
+  AND                          = 1;
+  OR                           = 2;
+  NOT                          = 3;
+}
+
+message ArithmeticExpr {
+  Expression   left     = 1;
+  ArithmeticOp operator = 2;
+  Expression   right    = 3;
+}
+
+enum ArithmeticOp {
+  ARITHMETIC_OP_UNSPECIFIED = 0;
+  ADD                       = 1;
+  SUBTRACT                  = 2;
+  MULTIPLY                  = 3;
+  DIVIDE                    = 4;
+}
+
+message BetweenExpr {
+  Expression value = 1;
+  Expression lower = 2;
+  Expression upper = 3;
+}
+
+message IsNullExpr {
+  Expression operand = 1;
+  bool       negated = 2;  // false = IS NULL, true = IS NOT NULL
+}
+
+
+message CaseExpr {
+  Expression          subject   = 1;  // absent = searched form
+  repeated WhenClause whens     = 2;
+  Expression          else_expr = 3;  // absent = no ELSE branch
+}
+
+message WhenClause {
+  Expression condition = 1;
+  Expression result    = 2;
+}
+
+message FunctionCallExpr {
+  string             name = 1;
+  repeated Expression args = 2;
+}
+
+message ColumnRef {
+  string name = 1;
+}
+
+message Literal {
+  oneof value {
+    string string_val = 1;
+    double double_val = 2;
+    int64  int_val    = 3;
+    bool   bool_val   = 4;
+  }
+}
+
+
+
+enum PipelineMode {
+  PIPELINE_MODE_UNSPECIFIED = 0;
+  DATA                      = 1;
+  STATE                     = 2;
+}
+
+enum FrequencyVal {
+  FREQUENCY_UNSPECIFIED = 0;
+  HIGH                  = 1;
+  MEDIUM                = 2;
+  LOW                   = 3;
+}
+
+enum DeliveryVal {
+  DELIVERY_UNSPECIFIED = 0;
+  AT_MOST_ONCE         = 1;
+  AT_LEAST_ONCE        = 2;
+  EXACTLY_ONCE         = 3;
+}

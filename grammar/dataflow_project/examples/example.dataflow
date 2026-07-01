@@ -1,0 +1,190 @@
+dataflow SmartBuildingMonitor {
+
+  -- ── producers ─────────────────────────────────────────────────────────────
+
+  -- high-frequency stream of raw sensor readings
+  producer SensorStream DATA frequency: high {
+      room_id    : STRING_TYPE,
+      celsius    : DOUBLE,
+      humidity   : DOUBLE,
+      event_time : TIMESTAMP
+  }
+
+  -- room catalogue with per-room metadata, refreshed periodically
+  producer RoomRegistry STATE frequency: low {
+      room_id     : STRING_TYPE,
+      room_name   : STRING_TYPE,
+      floor       : LONG,
+      max_celsius : DOUBLE
+  }
+
+  -- per-room alert thresholds, configured by building management
+  producer AlertConfig STATE frequency: low {
+      room_id        : STRING_TYPE,
+      alert_celsius  : DOUBLE
+  }
+
+
+  -- ── filter: sanity-check raw readings ────────────────────────────────────
+  -- drop events with physically impossible values or missing room identity.
+  -- demonstrates AND chain, range comparison, IS NOT NULL, and BETWEEN.
+  filter ValidReadings {
+      celsius >= -10.0 AND celsius <= 60.0
+      AND room_id IS NOT NULL
+      AND humidity BETWEEN 0.0 AND 100.0
+  }
+
+
+  -- ── derive: enrich each reading with computed columns ────────────────────
+  -- adds fahrenheit conversion (arithmetic), a rounded version (ROUND builtin),
+  -- and an overheating flag (boolean from comparison) without dropping anything.
+  derive WithFahrenheit {
+      celsius * 1.8 + 32.0          AS fahrenheit,
+      ROUND(celsius * 1.8 + 32.0, 1) AS fahrenheit_rounded,
+      celsius > 35.0                 AS is_overheating
+  }
+
+
+  -- ── select: slim the schema before joining ────────────────────────────────
+  -- drops humidity and fahrenheit_rounded, which are no longer needed downstream.
+  select ReadingCore {
+      room_id,
+      celsius,
+      fahrenheit,
+      is_overheating,
+      event_time
+  }
+
+
+  -- ── join (LEFT): attach room metadata to every reading ───────────────────
+  -- LEFT keeps readings even when the room_id is absent from the registry.
+  join Enriched {
+      ReadingCore + RoomRegistry
+      ON room_id = room_id
+      TYPE LEFT
+  }
+
+
+  -- ── join (INNER): restrict to rooms with a configured alert threshold ─────
+  -- INNER drops readings for rooms that have no entry in AlertConfig.
+  join Alertable {
+      Enriched + AlertConfig
+      ON room_id = room_id
+      TYPE INNER
+  }
+
+
+  -- ── filter: isolate readings that exceed the room's threshold ─────────────
+  -- cross-column comparison: celsius (from the sensor) vs alert_celsius
+  -- (from the AlertConfig join).
+  filter OverThreshold {
+      celsius > alert_celsius
+  }
+
+
+  -- ── window (sliding with SLIDE): 5-minute horizon, re-triggered every minute
+  window SlideWindow {
+      "5 minutes", event_time,
+      SLIDE "1 minute"
+  }
+
+
+  -- ── aggregate: per-room temperature statistics within each window slice ───
+  -- demonstrates GROUP BY together with AVG, MAX, MIN, STDDEV, and COUNT(*).
+  aggregate RoomStats {
+      GROUP BY room_id
+      AVG(celsius)    AS avg_celsius,
+      MAX(celsius)    AS max_celsius,
+      MIN(celsius)    AS min_celsius,
+      STDDEV(celsius) AS stddev_celsius,
+      COUNT(*)        AS reading_count
+  }
+
+
+  -- ── map_to_state (REPLACE): latest temperature per room ──────────────────
+  -- overwrites the stored value each time a new reading arrives.
+  map_to_state CurrentTemp {
+      KEY room_id VALUE celsius USING REPLACE
+  }
+
+  -- ── map_to_data (ISTREAM): emit on every state write ─────────────────────
+  map_to_data LiveUpdates {
+      ISTREAM
+  }
+
+  -- ── map_to_data (DSTREAM): emit when a room's entry is removed ───────────
+  -- fires when a sensor is decommissioned and its state entry is deleted.
+  map_to_data RoomOffline {
+      DSTREAM
+  }
+
+  -- ── map_to_data (RSTREAM): broadcast the full state on a cron schedule ───
+  map_to_data HourlySnapshot {
+      RSTREAM
+  }
+
+
+  -- ── consumers ─────────────────────────────────────────────────────────────
+
+  -- receives every live temperature update for real-time display
+  consumer Dashboard DATA frequency: high delivery: at_most_once
+
+  -- receives only over-threshold readings for alerting
+  consumer AlertSink DATA frequency: high delivery: at_least_once {
+      room_id : STRING_TYPE,
+      celsius : DOUBLE
+  }
+
+  -- receives windowed statistics for trend monitoring
+  consumer StatsDashboard DATA frequency: medium delivery: at_most_once {
+      room_id        : STRING_TYPE,
+      avg_celsius    : DOUBLE,
+      max_celsius    : DOUBLE,
+      min_celsius    : DOUBLE,
+      stddev_celsius : DOUBLE,
+      reading_count  : LONG
+  }
+
+  -- receives tombstones when rooms go offline, for audit purposes
+  consumer AuditLog DATA frequency: low delivery: exactly_once {
+      room_id : STRING_TYPE,
+      celsius : DOUBLE
+  }
+
+  -- receives hourly snapshots for long-term storage
+  consumer StateArchive DATA frequency: low delivery: at_least_once {
+      room_id : STRING_TYPE,
+      celsius : DOUBLE
+  }
+
+
+  -- ── edges ─────────────────────────────────────────────────────────────────
+
+  -- validation and enrichment pipeline
+  edge SensorStream -> ValidReadings
+  edge ValidReadings -> WithFahrenheit
+  edge WithFahrenheit -> ReadingCore
+  edge ReadingCore   -> Enriched
+  edge RoomRegistry  -> Enriched
+  edge Enriched      -> Alertable
+  edge AlertConfig   -> Alertable
+
+  -- alert branch: flag readings above threshold
+  edge Alertable    -> OverThreshold
+  edge OverThreshold -> AlertSink
+
+  -- windowed statistics branch
+  edge Alertable    -> SlideWindow
+  edge SlideWindow  -> RoomStats
+  edge RoomStats    -> StatsDashboard
+
+  -- state tracking branch
+  edge Alertable      -> CurrentTemp
+  edge CurrentTemp    -> LiveUpdates
+  edge CurrentTemp    -> RoomOffline
+  edge CurrentTemp    -> HourlySnapshot  [SCHEDULE: "0 * * * *"]
+  edge LiveUpdates    -> Dashboard
+  edge RoomOffline    -> AuditLog
+  edge HourlySnapshot -> StateArchive
+
+}

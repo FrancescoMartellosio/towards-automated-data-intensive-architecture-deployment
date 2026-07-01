@@ -1,0 +1,61 @@
+dataflow TemperatureMonitoring {
+
+  -- producers
+  producer SensorStream DATA frequency: high {
+      room_id     : STRING_TYPE,
+      temperature : DOUBLE,
+      event_time  : TIMESTAMP
+  }
+
+  producer RoomRegistry STATE frequency: low {
+      room_id   : STRING_TYPE,
+      room_name : STRING_TYPE,
+      floor     : LONG
+  }
+
+  -- action components
+  filter ValidReadings {
+      temperature > 0.0 AND room_id IS NOT NULL
+  }
+
+  join Enriched {
+      ValidReadings + RoomRegistry
+      ON room_id = room_id
+      TYPE LEFT
+  }
+
+  window MinuteWindow {
+      "1 minute", event_time
+  }
+
+  aggregate WindowedAvg {
+      GROUP BY room_id
+      AVG(temperature) AS avg_temp
+  }
+
+  map_to_state CurrentState {
+      KEY room_id VALUE temperature USING REPLACE
+  }
+
+  map_to_data HotAlerts {
+      ISTREAM
+  }
+
+  -- consumers
+  consumer Dashboard DATA frequency: high delivery: at_most_once
+  consumer StateStore STATE frequency: low delivery: at_least_once
+  consumer AlertStream DATA frequency: high delivery: at_most_once
+
+  -- edges
+  edge SensorStream  -> ValidReadings
+  edge ValidReadings -> Enriched
+  edge RoomRegistry  -> Enriched
+  edge Enriched      -> MinuteWindow
+  edge MinuteWindow  -> WindowedAvg
+  edge Enriched      -> CurrentState
+  --edge RoomRegistry  -> HotAlerts
+  edge CurrentState  -> HotAlerts
+  edge WindowedAvg   -> Dashboard
+  edge CurrentState  -> StateStore
+  edge HotAlerts     -> AlertStream
+}

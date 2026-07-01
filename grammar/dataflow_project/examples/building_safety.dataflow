@@ -1,0 +1,148 @@
+dataflow BuildingSafety {
+
+  -- producers
+  producer TempStream DATA frequency: high {
+      sensor_id  : STRING_TYPE,
+      room_id    : STRING_TYPE,
+      celsius    : DOUBLE,
+      event_time : TIMESTAMP
+  }
+
+  producer SmokeStream DATA frequency: high {
+      detector_id : STRING_TYPE,
+      room_id     : STRING_TYPE
+  }
+
+  producer RoomRegistry STATE frequency: low {
+      room_id   : STRING_TYPE,
+      room_name : STRING_TYPE,
+      floor     : LONG,
+      capacity  : LONG
+  }
+
+  -- ── Path 1: Fire detection ──────────────────────────────
+  -- keep only hot rooms before joining with smoke
+  filter HotRooms {
+      celsius > 30.0 AND room_id IS NOT NULL
+  }
+
+  -- a room is on fire if it is hot AND smoke is detected
+  join FireDetected {
+      HotRooms + SmokeStream
+      ON room_id = room_id
+      TYPE INNER
+  }
+
+  -- ── Path 2: Temperature monitoring ──────────────────────
+  -- derive Fahrenheit for the monitoring path
+  derive TempFeatures {
+      celsius * 1.8 + 32.0 AS fahrenheit
+  }
+
+  -- narrow schema before enrichment join
+  select TempForJoin {
+      sensor_id,
+      room_id,
+      celsius,
+      fahrenheit,
+      event_time
+  }
+
+  -- enrich with room metadata for monitoring and dashboard
+  join TempEnriched {
+      TempForJoin + RoomRegistry
+      ON room_id = room_id
+      TYPE LEFT
+  }
+
+  -- maintain current temperature per room as state
+  map_to_state CurrentTemp {
+      KEY room_id VALUE celsius USING REPLACE
+  }
+
+  -- emit current temperature on every update (live display)
+  map_to_data LiveTemp {
+      ISTREAM
+  }
+
+  -- hourly window for dashboard aggregation
+  window HourlyWindow {
+      "1 hour", event_time
+  }
+
+  -- compute hourly stats per room
+  aggregate HourlyStats {
+      GROUP BY room_id
+      AVG(celsius) AS avg_celsius,
+      MAX(celsius) AS max_celsius,
+      COUNT(*)     AS num_readings
+  }
+
+  -- emit full temperature state snapshot on schedule
+  map_to_data DailySnapshot {
+      RSTREAM
+  }
+
+  -- consumers
+  consumer AlertSink DATA frequency: high delivery: at_least_once {
+      room_id : STRING_TYPE,
+      celsius : DOUBLE
+  }
+
+  consumer LiveDisplay DATA frequency: high delivery: at_most_once {
+      room_id : STRING_TYPE,
+      celsius : DOUBLE
+  }
+
+  consumer Dashboard DATA frequency: low delivery: at_most_once {
+      room_id      : STRING_TYPE,
+      avg_celsius  : DOUBLE,
+      max_celsius  : DOUBLE,
+      num_readings : LONG
+  }
+
+  consumer StateStore STATE frequency: low delivery: at_least_once {
+      room_id : STRING_TYPE,
+      celsius : DOUBLE
+  }
+
+  consumer DailyReport DATA frequency: low delivery: exactly_once {
+      room_id : STRING_TYPE,
+      celsius : DOUBLE
+  }
+
+  -- edges
+
+  -- fan-out from TempStream: fire detection path and monitoring path
+  edge TempStream    -> HotRooms
+  edge TempStream    -> TempFeatures
+
+  -- fire detection path
+  edge HotRooms      -> FireDetected
+  edge SmokeStream   -> FireDetected
+  edge FireDetected  -> AlertSink
+
+  -- monitoring path: enrichment
+  edge TempFeatures  -> TempForJoin
+  edge TempForJoin   -> TempEnriched
+  edge RoomRegistry  -> TempEnriched
+
+  -- fan-out from TempEnriched:
+  --   path A: current state per room
+  --   path B: hourly aggregation for dashboard
+  edge TempEnriched  -> CurrentTemp
+  edge TempEnriched  -> HourlyWindow
+
+  -- live temperature state
+  edge CurrentTemp   -> LiveTemp
+  edge CurrentTemp   -> StateStore
+  edge LiveTemp      -> LiveDisplay
+
+  -- hourly dashboard
+  edge HourlyWindow  -> HourlyStats
+  edge HourlyStats   -> Dashboard    [SCHEDULE: "every 1 hour"]
+
+  -- daily snapshot of full temperature state
+  edge CurrentTemp   -> DailySnapshot
+  edge DailySnapshot -> DailyReport  [SCHEDULE: "every 24 hours"]
+}

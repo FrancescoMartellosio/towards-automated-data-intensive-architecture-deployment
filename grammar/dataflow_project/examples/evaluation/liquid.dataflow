@@ -1,0 +1,33 @@
+dataflow Liquid {
+
+  producer Events DATA frequency: high {
+      id         : STRING_TYPE,
+      value      : DOUBLE,
+      event_time : TIMESTAMP
+  }
+
+  window SlidingWindow {
+      "10 minutes", event_time,
+      SLIDE "1 minute"
+  }
+
+  aggregate IncrementalResult {
+      GROUP BY id
+      AVG(value) AS avg_value
+  }
+
+  consumer Dashboard DATA frequency: high delivery: at_most_once {
+      id        : STRING_TYPE,
+      avg_value : DOUBLE
+  }
+
+  consumer Archive DATA frequency: low delivery: at_least_once {
+      id        : STRING_TYPE,
+      avg_value : DOUBLE
+  }
+
+  edge Events            -> SlidingWindow
+  edge SlidingWindow     -> IncrementalResult
+  edge IncrementalResult -> Dashboard
+  edge IncrementalResult -> Archive       [SCHEDULE: "every 1 hour"]
+}

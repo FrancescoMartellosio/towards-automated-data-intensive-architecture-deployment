@@ -1,0 +1,80 @@
+-- SalesReport: a pipeline that computes daily sales summaries
+-- and emits them on a schedule to two consumers with declared schemas.
+--
+-- Demonstrates:
+--   - schedule on edges (periodic emission to sinks)
+--   - schema on consumers (declared expected schema for validation)
+--   - fan-out (two consumers receiving different views of the same aggregation)
+
+dataflow SalesReport {
+
+  -- producers
+  producer SalesStream DATA frequency: high {
+      order_id   : STRING_TYPE,
+      product_id : STRING_TYPE,
+      category   : STRING_TYPE,
+      amount     : DOUBLE,
+      quantity   : LONG,
+      sale_time  : TIMESTAMP
+  }
+
+  -- action components
+
+  filter ValidSales {
+      amount > 0.0 AND category IS NOT NULL AND quantity > 0
+  }
+
+  window DailyWindow {
+      "1 day", sale_time
+  }
+
+  aggregate DailySummary {
+      GROUP BY category
+      SUM(amount)   AS total_revenue,
+      COUNT(*)      AS num_orders,
+      AVG(amount)   AS avg_order_value
+  }
+
+  derive EnrichedSummary {
+      total_revenue * 0.2 AS estimated_tax
+  }
+
+  select ReportPayload {
+      category,
+      total_revenue,
+      num_orders,
+      avg_order_value,
+      estimated_tax
+  }
+
+  select LeanPayload {
+      category,
+      total_revenue,
+      num_orders
+  }
+
+  -- consumers with declared expected schemas
+  consumer ReportStore DATA frequency: low delivery: exactly_once {
+      category        : STRING_TYPE,
+      total_revenue   : DOUBLE,
+      num_orders      : LONG,
+      avg_order_value : DOUBLE,
+      estimated_tax   : DOUBLE
+  }
+
+  consumer Dashboard DATA frequency: low delivery: at_most_once {
+      category      : STRING_TYPE,
+      total_revenue : DOUBLE,
+      num_orders    : LONG
+  }
+
+  -- edges
+  edge SalesStream    -> ValidSales
+  edge ValidSales     -> DailyWindow
+  edge DailyWindow    -> DailySummary
+  edge DailySummary   -> EnrichedSummary
+  edge EnrichedSummary -> ReportPayload
+  edge EnrichedSummary -> LeanPayload
+  edge ReportPayload  -> ReportStore  [SCHEDULE: "0 6 * * *"]
+  edge LeanPayload    -> Dashboard    [SCHEDULE: "every 1 hour"]
+}

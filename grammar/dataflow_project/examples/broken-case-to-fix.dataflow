@@ -1,0 +1,166 @@
+dataflow BuildingSafety {
+
+  -- producers
+  producer TempStream DATA frequency: high {
+      sensor_id  : STRING_TYPE,
+      room_id    : STRING_TYPE,
+      celsius    : DOUBLE,
+      event_time : TIMESTAMP
+  }
+
+  producer SmokeStream DATA frequency: high {
+      detector_id  : STRING_TYPE,
+      room_id      : STRING_TYPE,
+      smoke_level  : DOUBLE,
+      event_time   : TIMESTAMP
+  }
+
+  producer RoomRegistry STATE frequency: low {
+      room_id    : STRING_TYPE,
+      room_name  : STRING_TYPE,
+      floor      : LONG,
+      capacity   : LONG
+  }
+
+  -- filter out invalid temperature readings
+  filter ValidTemp {
+      celsius > -50.0 AND celsius < 150.0
+      AND room_id IS NOT NULL
+  }
+
+  -- filter out invalid smoke readings
+  filter ValidSmoke {
+      smoke_level >= 0.0 AND smoke_level <= 100.0
+      AND room_id IS NOT NULL
+  }
+
+  -- derive Fahrenheit and a danger indicator from temperature
+  derive TempFeatures {
+      celsius * 1.8 + 32.0 AS fahrenheit,
+      CASE
+          WHEN celsius > 60.0 THEN 'critical'
+          WHEN celsius > 40.0 THEN 'warning'
+          ELSE 'normal'
+      END AS temp_status
+  }
+
+  -- keep only relevant columns before joining with room registry
+  select TempForJoin {
+      sensor_id,
+      room_id,
+      celsius,
+      fahrenheit,
+      temp_status,
+      event_time
+  }
+
+  -- enrich temperature events with room metadata
+  join TempEnriched {
+      TempForJoin + RoomRegistry
+      ON room_id = room_id
+      TYPE LEFT
+  }
+
+  -- enrich smoke events with room metadata
+  join SmokeEnriched {
+      ValidSmoke + RoomRegistry
+      ON room_id = room_id
+      TYPE LEFT
+  }
+
+  -- detect rooms with both high temperature and smoke simultaneously
+  -- stream-stream join on room_id within a time window
+  join DangerousRooms {
+      TempEnriched + SmokeEnriched
+      ON room_id = room_id
+      TYPE INNER
+  }
+
+  -- filter to keep only rooms where both conditions exceed thresholds
+  filter ConfirmedDanger {
+      celsius > 40.0 AND smoke_level > 30.0
+  }
+
+  -- hourly window on temperature stream for aggregation
+  window HourlyWindow {
+      "1 hour", event_time
+  }
+
+  -- compute hourly stats per room from temperature stream
+  aggregate HourlyStats {
+      GROUP BY room_id
+      AVG(celsius)    AS avg_celsius,
+      MAX(celsius)    AS max_celsius,
+      COUNT(*)        AS num_readings
+  }
+
+  -- maintain current danger level per room as state
+  map_to_state DangerState {
+      KEY room_id VALUE celsius USING MAXIMUM
+  }
+
+  -- emit alert on every dangerous event (ISTREAM)
+  map_to_data DangerAlerts {
+      ISTREAM
+  }
+
+  -- emit full danger state snapshot on schedule (RSTREAM)
+  map_to_data DailySnapshot {
+      RSTREAM
+  }
+
+  -- consumers
+  consumer Dashboard DATA frequency: high delivery: at_most_once
+
+  consumer AlertSink DATA frequency: high delivery: at_least_once {
+      room_id    : STRING_TYPE,
+      room_name  : STRING_TYPE,
+      celsius    : DOUBLE,
+      smoke_level : DOUBLE
+  }
+
+  consumer StateStore STATE frequency: low delivery: at_least_once {
+      room_id : STRING_TYPE,
+      celsius : DOUBLE
+  }
+
+  consumer DailyReport DATA frequency: low delivery: exactly_once {
+      room_id : STRING_TYPE,
+      celsius : DOUBLE
+  }
+
+  -- edges
+  -- temperature processing path
+  edge TempStream      -> ValidTemp
+  edge ValidTemp       -> TempFeatures
+  edge TempFeatures    -> TempForJoin
+  edge TempForJoin     -> TempEnriched
+  edge RoomRegistry    -> TempEnriched
+
+  -- smoke processing path
+  edge SmokeStream     -> ValidSmoke
+  edge ValidSmoke      -> SmokeEnriched
+  edge RoomRegistry    -> SmokeEnriched
+
+  -- fan-out from TempEnriched: windowed path and danger detection path
+  edge TempEnriched    -> HourlyWindow
+  edge TempEnriched    -> DangerousRooms
+
+  -- danger detection: join temperature and smoke streams
+  edge SmokeEnriched   -> DangerousRooms
+  edge DangerousRooms  -> ConfirmedDanger
+
+  -- windowed aggregation path -> Dashboard
+  edge HourlyWindow    -> HourlyStats
+  edge HourlyStats     -> Dashboard
+
+  -- state management path
+  edge ConfirmedDanger -> DangerState
+  edge DangerState     -> DangerAlerts
+  edge DangerState     -> DailySnapshot
+  edge DangerState     -> StateStore
+
+  -- consumers
+  edge DangerAlerts    -> AlertSink
+  edge DailySnapshot   -> DailyReport  [SCHEDULE: "0 6 * * *"]
+}

@@ -1,0 +1,220 @@
+dataflow SmartOfficeBuilding {
+
+  -- Producers 
+
+  -- real-time power readings emitted by smart meters installed in each room
+  producer PowerMeters DATA frequency: high {
+      meter_id   : STRING_TYPE,
+      room_id    : STRING_TYPE,
+      watts      : DOUBLE,
+      event_time : TIMESTAMP
+  }
+
+  -- real-time temperature readings from climate sensors
+  producer TempSensors DATA frequency: high {
+      sensor_id  : STRING_TYPE,
+      room_id    : STRING_TYPE,
+      celsius    : DOUBLE,
+      event_time : TIMESTAMP
+  }
+
+  -- static room catalog maintained by facilities management, updated infrequently
+  producer RoomCatalog STATE frequency: low {
+      room_id   : STRING_TYPE,
+      room_name : STRING_TYPE,
+      floor     : LONG,
+      zone      : STRING_TYPE
+  }
+
+  -- current electricity tariff per zone, updated by the energy supplier
+  -- rate changes trigger immediate downstream reactions (load shedding, alerts)
+  producer EnergyTariff STATE frequency: low {
+      zone             : STRING_TYPE,
+      rate_eur_per_kwh : DOUBLE,
+      valid_from       : TIMESTAMP
+  }
+
+  --action components:
+
+  -- add Fahrenheit conversion and a comfort flag
+  -- rooms outside 18–28 °C are considered uncomfortable
+  derive TempWithMetrics {
+      celsius * 1.8 + 32.0 AS fahrenheit,
+      CASE WHEN celsius > 28.0 OR celsius < 18.0 THEN TRUE ELSE FALSE END AS is_uncomfortable
+  }
+
+  -- narrow the schema to the columns needed by the downstream join
+  select DropSensorID {
+      room_id,
+      celsius,
+      fahrenheit,
+      is_uncomfortable,
+      event_time
+  }
+
+  -- enrich each reading with room name, floor, and zone
+  -- DATA + STATE enrichment join: the DATA side drives execution, no schedule on the STATE edge
+  join TempEnriched {
+      DropSensorID + RoomCatalog
+      ON room_id = room_id
+      TYPE LEFT
+  }
+
+  -- fan-out from TempEnriched:
+  --   comfort  → immediate comfort alerts             (event-driven)
+  --   peak     → per-room peak temperature state      (exported hourly)
+
+  -- comfort: forward only uncomfortable readings for alerting
+  filter ComfortBreach {
+      is_uncomfortable = TRUE
+  }
+
+  -- peak: keep the highest temperature ever recorded per room
+  --         MAXIMUM only updates the state when the new value exceeds the stored one
+  map_to_state RoomPeakTemp {
+      KEY room_id VALUE celsius USING MAXIMUM
+  }
+
+
+  -- fan-out from PowerMeters:
+  --   overload  → immediate overload alerts  (event-driven)
+  --   windowed  → hourly energy dashboard    (windowed, no state)
+  --   peak      → all-time peak power state  (event-driven, no window)
+
+  -- overload: alert immediately if a room draws more than 5 kW
+  filter OverloadDetected {
+      watts > 5000.0
+  }
+
+  -- windowed: group power readings into tumbling 1-hour windows
+  window HourlyWindow {
+      "1 hour", event_time
+  }
+
+  -- compute energy statistics per room for each completed window
+  -- result goes straight to the dashboard — no state involved
+  aggregate HourlyStats {
+      GROUP BY room_id
+      SUM(watts)   AS total_watts,
+      MAX(watts)   AS peak_watts,
+      COUNT(*)     AS num_readings
+  }
+
+  -- peak: track the all-time peak wattage recorded per room
+  -- MAXIMUM only updates the state when a new reading exceeds the stored peak
+  -- fed directly from raw events, no windowing involved
+  map_to_state RoomPeakPower {
+      KEY room_id VALUE watts USING MAXIMUM
+  }
+
+  -- derive on STATE: add an estimated hourly cost at the current peak draw
+  -- allows downstream consumers to reason about cost without doing the math themselves
+  derive PowerWithCost {
+      watts * 0.00025 AS estimated_cost_eur
+  }
+
+  -- emit an event whenever a room sets a new all-time power record (ISTREAM)
+  -- combined with MAXIMUM this fires only when the peak is actually broken
+  map_to_data PeakPowerStream {
+      ISTREAM
+  }
+
+
+  -- convert tariff state changes into a DATA event stream (ISTREAM)
+  -- fires whenever a zone rate is added or updated in EnergyTariff
+  -- not achievable with aggregation: there is no event stream over tariff data to group
+  map_to_data TariffUpdates {
+      ISTREAM
+  }
+
+  -- forward only significant rate spikes so the building management system
+  -- can shed non-essential loads before the expensive period begins
+  filter HighTariffAlert {
+      rate_eur_per_kwh > 0.30
+  }
+
+
+  -- receives an alert for every event where a room is outside the comfort range
+  consumer ComfortAlerts DATA frequency: high delivery: at_least_once {
+      room_id    : STRING_TYPE,
+      room_name  : STRING_TYPE,
+      celsius    : DOUBLE,
+      fahrenheit : DOUBLE
+  }
+
+  -- persists the peak temperature state, refreshed hourly
+  consumer TempStateStore STATE frequency: low delivery: at_least_once {
+      room_id : STRING_TYPE,
+      celsius : DOUBLE
+  }
+
+  -- receives an alert whenever the electricity rate spikes above the threshold
+  consumer TariffAlerts DATA frequency: low delivery: at_least_once {
+      zone             : STRING_TYPE,
+      rate_eur_per_kwh : DOUBLE
+  }
+
+  -- receives an alert for every event where a room draws more than 5 kW
+  consumer OverloadAlerts DATA frequency: high delivery: at_least_once {
+      room_id : STRING_TYPE,
+      watts   : DOUBLE
+  }
+
+  -- receives hourly energy statistics per room for display on the dashboard
+  consumer EnergyDashboard DATA frequency: low delivery: at_most_once {
+      room_id      : STRING_TYPE,
+      total_watts     : DOUBLE,
+      peak_watts   : DOUBLE,
+      num_readings : LONG
+  }
+
+  -- persists the all-time peak power state per room, refreshed hourly
+  consumer PeakPowerStore STATE frequency: low delivery: at_least_once {
+      room_id : STRING_TYPE,
+      watts   : DOUBLE
+  }
+
+  -- receives one record per room whenever a new all-time power peak is set
+  consumer PeakPowerReport DATA frequency: low delivery: exactly_once {
+      room_id             : STRING_TYPE,
+      watts               : DOUBLE,
+      estimated_cost_eur  : DOUBLE
+  }
+
+
+  -- temperature path: sensors → derive → narrow → enrich
+  edge TempSensors     -> TempWithMetrics
+  edge TempWithMetrics -> DropSensorID
+  edge DropSensorID     -> TempEnriched
+  edge RoomCatalog     -> TempEnriched       
+
+  -- comfort: breach → immediate alert
+  edge TempEnriched    -> ComfortBreach
+  edge ComfortBreach   -> ComfortAlerts
+
+  -- peak: temperature state → hourly store
+  edge TempEnriched    -> RoomPeakTemp
+  edge RoomPeakTemp    -> TempStateStore     [SCHEDULE: "every 1 hour"]
+
+  -- power path: meters → detect / aggregate
+  -- overload: immediate alert
+  edge PowerMeters      -> OverloadDetected
+  edge OverloadDetected -> OverloadAlerts
+
+  -- windowed: hourly window → aggregate → dashboard (no state on this path)
+  edge PowerMeters      -> HourlyWindow
+  edge HourlyWindow     -> HourlyStats
+  edge HourlyStats      -> EnergyDashboard
+
+  -- peak: raw events → peak power state → cost enrichment → hourly export
+  edge PowerMeters      -> RoomPeakPower
+  edge RoomPeakPower    -> PeakPowerStore
+  edge RoomPeakPower    -> PowerWithCost     [SCHEDULE: "every 1 hour"]
+  edge PowerWithCost    -> PeakPowerStream   [SCHEDULE: "every 1 hour"]
+  edge PeakPowerStream  -> PeakPowerReport
+
+  -- tariff path: react to rate changes → alert on spikes
+  edge EnergyTariff    -> TariffUpdates   [SCHEDULE: "every 5 minutes"]
+  edge TariffUpdates   -> HighTariffAlert
+  edge HighTariffAlert -> TariffAlerts
+}

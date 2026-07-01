@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package assignment.v1;
+
+import "adl.proto";
+
+
+
+
+enum Engine {
+  ENGINE_UNSPECIFIED = 0;
+  SPARK_STREAMING    = 1;  // continuous, low-latency processing
+  SPARK_BATCH        = 2;  // scheduled batch processing
+  POSTGRESQL_MV      = 3;  // PostgreSQL materialized views
+}
+
+
+
+enum StorageSystem {
+  STORAGE_UNSPECIFIED = 0;
+  KAFKA               = 1;  // used for DATA producers and consumers
+  KEY_VALUE_STORE     = 2;  // used for STATE producers and consumers
+}
+
+
+
+// assigns one action-component node to the engine that executes it.
+message EngineAssignment {
+  string node_id = 1;  // matches Node.id in the ADL Dataflow
+  Engine engine  = 2;
+}
+
+// assign one producer or consumer node to a concrete storage resource.
+message StorageAssignment {
+  string        node_id       = 1;  // matches Node.id in the ADL Dataflow
+  StorageSystem storage       = 2;
+  string        resource_name = 3;  //  "sensor-readings", "room-registry"
+}
+
+
+/* Standalone collection of engine assignments for a dataflow.
+   Can be serialized and loaded independently of the ADL proto,
+   and passed directly to the partitioner. */
+message EngineAssignments {
+  string                    dataflow_name      = 1;
+  repeated EngineAssignment engine_assignments = 2;
+}
+
+
+/* Serializable assignments file: bundles engine and storage assignments
+   for a dataflow without embedding the ADL proto.
+   Produced by an example/config script and consumed by the router CLI via
+   --assignments=<file.pb>. */
+message Assignments {
+  EngineAssignments          engine  = 1;
+  repeated StorageAssignment storage = 2;
+}
+
+
+/* Top-level message bundling the ADL dataflow with all assignments.
+   Used internally by the subgraph builder. */
+message DataflowAssignment {
+  dataflow.adl.v1.Dataflow    dataflow             = 1;
+  repeated EngineAssignment   engine_assignments   = 2;
+  repeated StorageAssignment  storage_assignments  = 3;
+}

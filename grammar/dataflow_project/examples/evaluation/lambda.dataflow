@@ -1,0 +1,47 @@
+dataflow Lambda {
+
+  producer LiveEvents DATA frequency: high {
+      id         : STRING_TYPE,
+      value      : DOUBLE,
+      event_time : TIMESTAMP
+  }
+
+  producer HistoricalData DATA frequency: low {
+      id         : STRING_TYPE,
+      value      : DOUBLE,
+      event_time : TIMESTAMP
+  }
+
+  window RecentWindow {
+      "5 minutes", event_time
+  }
+
+  aggregate streamingOperation {
+      GROUP BY id
+      AVG(value) AS avg_value
+  }
+
+  aggregate batchOperation {
+      GROUP BY id
+      AVG(value) AS avg_value
+  }
+
+  consumer SpeedLayer DATA frequency: high delivery: at_most_once {
+      id        : STRING_TYPE,
+      avg_value : DOUBLE
+  }
+
+  consumer BatchLayer DATA frequency: low delivery: at_least_once {
+      id        : STRING_TYPE,
+      avg_value : DOUBLE
+  }
+
+-- speed path
+edge LiveEvents       -> RecentWindow
+edge RecentWindow     -> streamingOperation
+edge streamingOperation  -> SpeedLayer
+
+-- batch path
+edge HistoricalData   -> batchOperation    [SCHEDULE: "every 1 hour"]
+edge batchOperation      -> BatchLayer
+}

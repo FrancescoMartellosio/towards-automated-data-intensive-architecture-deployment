@@ -1,0 +1,23 @@
+dataflow Kappa {
+  producer Events DATA frequency: high {
+      id         : STRING_TYPE,
+      value      : DOUBLE,
+      event_time : TIMESTAMP
+  }
+
+  map_to_state CurrentState {
+      KEY id VALUE value USING REPLACE
+  }
+
+  map_to_data LiveStream   { ISTREAM }
+  map_to_data SnapshotStream { RSTREAM }
+
+  consumer LiveConsumer     DATA frequency: high delivery: at_most_once
+  consumer SnapshotConsumer DATA frequency: low  delivery: at_least_once
+
+  edge Events          -> CurrentState
+  edge CurrentState    -> LiveStream
+  edge CurrentState    -> SnapshotStream
+  edge LiveStream      -> LiveConsumer
+  edge SnapshotStream  -> SnapshotConsumer [SCHEDULE: "every 1 hour"]
+}

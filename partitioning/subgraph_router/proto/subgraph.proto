@@ -1,0 +1,77 @@
+syntax = "proto3";
+
+package subgraph.v1;
+
+import "adl.proto";
+import "assignment.proto";
+
+
+
+enum ResourceType {
+  RESOURCE_TYPE_UNSPECIFIED = 0;
+
+  // translated producers / consumers
+  KAFKA_SOURCE     = 1;  // DATA producer → Kafka topic (read)
+  KAFKA_SINK       = 2;  // DATA consumer → Kafka topic (write)
+  KV_STORE_SOURCE  = 3;  // STATE producer → key-value store (read)
+  KV_STORE_SINK    = 4;  // STATE consumer → key-value store (write)
+
+  // handoff nodes injected at partition boundaries 
+  HANDOFF_KAFKA_SOURCE  = 5;  // DATA edge  → Kafka topic handoff (read side)
+  HANDOFF_KAFKA_SINK    = 6;  // DATA edge  → Kafka topic handoff (write side)
+  HANDOFF_KV_SOURCE     = 7;  // STATE edge → KV-store handoff    (read side)
+  HANDOFF_KV_SINK       = 8;  // STATE edge → KV-store handoff    (write side)
+}
+
+
+
+// Represents a concrete I/O endpoint within the subgraph.
+message ResourceNode {
+  string                       id            = 1;
+  ResourceType                 resource_type = 2;
+  string                       resource_name = 3;  
+  repeated dataflow.adl.v1.FieldDef schema   = 4; 
+}
+
+
+
+
+// absent = continuous (no schedule declared on the edge).
+message Schedule {
+  oneof trigger {
+    string cron     = 1;  // e.g. "0 6 * * *"
+    string interval = 2;  // e.g. "1 hour"
+  }
+}
+
+
+
+// Directed edge between two nodes within this subgraph.
+// Both from_node and to_node must be ids of nodes declared in the same Subgraph.
+message SubgraphEdge {
+  string   from_node = 1;
+  string   to_node   = 2;
+  Schedule schedule  = 3;  // parsed from ADL edge; absent = continuous
+}
+
+
+/*
+A Subgraph is the execution unit produced by the router for one engine
+partition.  It is self-contained: every node it references is declared
+within it and every edge connects two nodes that both belong to it.
+*/
+message Subgraph {
+  assignment.v1.Engine          engine         = 1;
+  repeated ResourceNode         resource_nodes = 2;
+  repeated dataflow.adl.v1.Step step_nodes     = 3;
+  repeated SubgraphEdge         edges          = 4;
+  string                        name           = 5;  
+}
+
+
+
+// output of the partitioner, one Subgraph per engine partition.
+message DataflowSubgraphs {
+  string            dataflow_name = 1;
+  repeated Subgraph subgraphs     = 2;
+}
